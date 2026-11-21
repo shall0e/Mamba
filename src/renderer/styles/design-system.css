@@ -2635,3 +2635,239 @@ html[data-theme] .play-button:focus-visible {
   width: auto;
   min-height: 36px;
 }
+
+/* Search results: only the centered search field sits above the result grid. */
+.search-page.has-results .search-field {
+  margin-inline: auto;
+}
+.search-results :is(.results-heading, #catalog-status, .discovery-toolbar) {
+  display: none;
+}
+.sidebar-recents {
+  overflow: hidden;
+}
+.sidebar-recent-group {
+  margin-bottom: 0;
+}
+
+/* Game details: hero, then reading column with a quiet facts sidebar. */
+#game-page #game-content {
+  max-width: 1100px;
+}
+#game-page #game-content .detail-hero {
+  max-width: none;
+  margin-bottom: 40px;
+}
+#game-page #game-content .detail-intro h1 {
+  font-size: 40px;
+  margin-bottom: 20px;
+}
+#game-page #game-content .detail-owned {
+  font-size: 13px;
+}
+#game-page .detail-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 280px;
+  gap: 48px;
+  align-items: start;
+}
+#game-page .detail-body.no-aside {
+  grid-template-columns: minmax(0, 1fr);
+}
+#game-page .detail-main {
+  min-width: 0;
+}
+#game-page .detail-main > .detail-section {
+  margin: 0 0 32px;
+  padding: 0 0 32px;
+  border-bottom: 1px solid var(--line);
+}
+#game-page .detail-main > .detail-section:last-child {
+  border-bottom: 0;
+}
+#game-page .detail-main > .detail-section:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+#game-page .detail-main h2,
+#game-page .detail-aside h2 {
+  font-size: 20px;
+  margin: 0 0 16px;
+}
+#game-page .detail-aside {
+  position: sticky;
+  top: 24px;
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--foreground-fill);
+}
+#game-page .detail-aside h2 {
+  font-size: 16px;
+}
+#game-page #game-content .detail-aside .detail-metadata {
+  padding: 0;
+  width: 100%;
+  max-width: none;
+  justify-self: stretch;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  margin: 0;
+}
+#game-page #game-content .detail-aside .detail-metadata > div {
+  padding: 0;
+}
+#game-page #game-content .detail-aside .detail-metadata dt {
+  font-size: 12px;
+  margin: 0 0 4px;
+  opacity: 0.72;
+}
+#game-page #game-content .detail-aside .detail-metadata dd {
+  margin: 0;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+#game-page #game-content .game-downloads > summary h2 {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 12px;
+  margin: 0;
+}
+#game-page #game-content .downloads-count {
+  font-size: 12px;
+  font-weight: 400;
+  opacity: 0.72;
+}
+#game-page #game-content .download-filters {
+  margin: 16px 0 8px;
+}
+#game-page #game-content .download-filters .version-search {
+  width: 100%;
+  max-width: 360px;
+}
+#game-page #game-content .version-list .version-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 16px;
+  padding: 16px 0;
+}
+#game-page #game-content .version-card h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 400;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#game-page #game-content .release-facts {
+  margin: 4px 0 0;
+  font-size: 12px;
+  opacity: 0.72;
+}
+#game-page #game-content .version-tags {
+  margin-top: 8px;
+}
+#game-page #game-content .version-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+#game-page #game-content .version-more {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  padding-top: 8px;
+}
+@media (max-width: 1100px) {
+  #game-page .detail-body {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 32px;
+  }
+  #game-page .detail-aside {
+    position: static;
+    order: -1;
+  }
+  #game-page #game-content .detail-aside .detail-metadata {
+    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  }
+}
+#game-page #game-content .installation-location {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 16px;
+  margin-bottom: 16px;
+}
+#game-page #game-content .installation-folder {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+}
+#game-page #game-content .installation-facts {
+  grid-column: 1;
+  margin: 0;
+  font-size: 12px;
+  opacity: 0.72;
+}
+#game-page #game-content .installation-location > button {
+  grid-row: 1 / span 2;
+  grid-column: 2;
+}
+#game-page #game-content .manage-installation > summary {
+  min-height: 40px;
+  font-size: 14px;
+}
+#game-page #game-content .manage-installation[open] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 24px;
+  padding-top: 8px;
+}
+#game-page #game-content .manage-installation .installation-fields {
+  display: grid;
+  grid-template-columns: 120px minmax(0, 1fr);
+  gap: 8px 16px;
+  margin: 0;
+}
+#game-page #game-content .manage-installation .installation-fields dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+#game-page #game-content .manage-installation h3 {
+  font-size: 14px;
+  margin: 0 0 12px;
+}
+#game-page
+  #game-content
+  .manage-installation
+  :is(.launch-options-editor, .installation-integrations) {
+  display: grid;
+  gap: 12px;
+  max-width: 520px;
+}
+#game-page
+  #game-content
+  .manage-installation
+  :is(.launch-options-editor, .installation-integrations)
+  :is(h3, p) {
+  margin: 0;
+}
+#game-page #game-content .manage-installation .game-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+}
+#game-page
+  #game-content
+  .manage-installation
+  :is(.launch-options-editor, .installation-integrations),
+#game-page #game-content .manage-installation > .game-actions:last-child {
+  margin-top: 8px;
+  padding-top: 24px;
+  border-top: 1px solid var(--line);
+}

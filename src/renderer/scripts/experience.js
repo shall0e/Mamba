@@ -282,50 +282,34 @@
       }
       return control;
     };
-    const methods = [
-      ...new Set(resolved.options.flatMap((option) => option.services || ['torbox'])),
-    ];
-    const service = select('Filter versions by service', [
-      ['all', 'All services'],
-      ...methods.map((id) => [id, names[id]]),
-    ]);
-    const sources = [...new Set(resolved.options.flatMap((option) => option.sources))];
-    const source = select('Filter versions by source', [
-      ['all', 'All sources'],
-      ...sources.map((name) => [name, name]),
-    ]);
+    // Versions that cannot be downloaded right now are tucked behind a toggle so the list
+    // only shows choices that actually work.
+    const usable = (option) =>
+      option.available && !option.traits.incompatible && !option.traits.partial;
     const query = node('input', undefined, 'version-search');
-    const sort = select('Sort releases', [
-      ['recommended', 'Recommended first'],
-      ['name', 'Name A–Z'],
-    ]);
     query.type = 'search';
-    query.placeholder = 'Filter versions';
-    query.setAttribute('aria-label', 'Filter versions');
-    filters.append(service, source, query, sort);
-    const releaseHeader = node('header', undefined, 'release-section-header');
-    const releaseTitle = section.querySelector(':scope > h2');
-    if (releaseTitle) releaseHeader.append(releaseTitle);
-    releaseHeader.append(filters);
-    section.append(releaseHeader, list);
-    let limit = 6;
+    query.placeholder = 'Search versions';
+    query.setAttribute('aria-label', 'Search versions');
+    filters.append(query);
+    filters.hidden = resolved.options.length <= 6;
+    section.append(filters, list);
+    let limit = 4;
+    let showUnavailable = false;
     const draw = () => {
       list.replaceChildren();
-      const options = [...resolved.options]
-        .sort((a, b) =>
-          sort.value === 'name'
-            ? a.release.localeCompare(b.release)
-            : Number(b.gameId === data.preferredReleaseId) -
-                Number(a.gameId === data.preferredReleaseId) ||
-              Number(b.gameId === resolved.best?.gameId) -
-                Number(a.gameId === resolved.best?.gameId),
+      const matching = [...resolved.options]
+        .sort(
+          (a, b) =>
+            Number(usable(b)) - Number(usable(a)) ||
+            Number(b.gameId === data.preferredReleaseId) -
+              Number(a.gameId === data.preferredReleaseId) ||
+            Number(b.gameId === resolved.best?.gameId) - Number(a.gameId === resolved.best?.gameId),
         )
-        .filter(
-          (option) =>
-            (service.value === 'all' || (option.services || ['torbox']).includes(service.value)) &&
-            (source.value === 'all' || option.sources.includes(source.value)) &&
-            option.release.toLowerCase().includes(query.value.trim().toLowerCase()),
+        .filter((option) =>
+          option.release.toLowerCase().includes(query.value.trim().toLowerCase()),
         );
+      const hiddenCount = matching.filter((option) => !usable(option)).length;
+      const options = showUnavailable ? matching : matching.filter(usable);
       for (const option of options.slice(0, limit)) {
         const best =
           resolved.best?.gameId === option.gameId && resolved.best?.linkIndex === option.linkIndex;
@@ -333,27 +317,18 @@
         const info = node('div', undefined, 'version-info');
         const title = node('h3', option.release);
         info.append(title);
-        const meta = node('dl', undefined, 'release-metadata');
-        for (const [label, value] of [
-          ['Source', option.sources.join(', ')],
-          ['Host', option.host],
-          ['Size', option.fileSize],
-          ['Version', option.traits.version],
-        ]) {
-          if (!value) continue;
-          const group = node('div');
-          group.append(node('dt', label), node('dd', String(value)));
-          meta.append(group);
-        }
-        info.append(meta);
+        title.title = option.release;
+        const facts = [
+          option.fileSize,
+          option.traits.version ? 'Version ' + option.traits.version : '',
+        ].filter(Boolean);
+        if (facts.length) info.append(node('p', facts.join(' · '), 'release-facts'));
         const tags = node('div', undefined, 'version-tags');
         if (option.gameId === data.preferredReleaseId)
           tags.append(node('span', 'Previously installed'));
-        else if (best && option.available && !option.traits.incompatible && !option.traits.partial)
-          tags.append(node('span', 'Recommended'));
+        else if (best && usable(option)) tags.append(node('span', 'Recommended'));
         if (option.traits.portable) tags.append(node('span', 'Portable'));
-        if (option.traits.english) tags.append(node('span', 'English / multilingual'));
-        if (!option.available || option.traits.incompatible || option.traits.partial)
+        if (!usable(option))
           tags.append(
             node(
               'span',
@@ -364,7 +339,7 @@
                   : 'Unavailable',
             ),
           );
-        info.append(tags);
+        if (tags.children.length) info.append(tags);
         const controls = node('div', undefined, 'version-controls');
         const services = option.services || ['torbox'];
         const method = select(
@@ -373,9 +348,7 @@
         );
         const preferred = downloadPreferences.preferredDownloadService;
         if (services.includes(preferred)) method.value = preferred;
-        if (service.value !== 'all') method.value = service.value;
-        if (services.length > 1) controls.append(method);
-        else controls.append(node('span', names[services[0]] || 'No service', 'version-service'));
+        if (services.length > 1 && usable(option)) controls.append(method);
         const existing = recentJobs.find(
           (job) =>
             job.gameId === option.gameId &&
@@ -418,27 +391,47 @@
         card.append(info, controls);
         list.append(card);
       }
-      if (!options.length) list.append(node('p', 'No versions match these filters.', 'field-hint'));
-      if (options.length > limit)
+      if (!options.length)
         list.append(
+          node(
+            'p',
+            query.value.trim()
+              ? 'No versions match your search.'
+              : 'No versions can be downloaded right now. Check your download services in Settings.',
+            'field-hint',
+          ),
+        );
+      const more = node('div', undefined, 'version-more');
+      if (options.length > limit)
+        more.append(
           action(
-            'Show more versions (' + (options.length - limit) + ')',
+            'Show more (' + (options.length - limit) + ')',
             () => {
-              limit += 12;
+              limit += 8;
               draw();
             },
             'chevron-down',
             'text-button more-versions',
           ),
         );
+      if (hiddenCount)
+        more.append(
+          action(
+            showUnavailable
+              ? 'Hide unavailable versions'
+              : 'Show unavailable versions (' + hiddenCount + ')',
+            () => {
+              showUnavailable = !showUnavailable;
+              draw();
+            },
+            showUnavailable ? 'eye-off' : 'eye',
+            'text-button more-versions',
+          ),
+        );
+      if (more.children.length) list.append(more);
     };
-    for (const control of [service, source, sort])
-      control.onchange = () => {
-        limit = 6;
-        draw();
-      };
     query.oninput = () => {
-      limit = 6;
+      limit = 4;
       draw();
     };
     draw();
@@ -725,14 +718,20 @@
       const heading = node('h1', data.name);
       heading.id = 'game-title';
       heading.tabIndex = -1;
-      intro.append(node('p', data.steamId ? 'STEAM GAME' : 'YOUR GAME', 'page-eyebrow'), heading);
+      intro.append(heading);
       const metadata = node('dl', undefined, 'detail-metadata');
+      const storage = data.space && !data.space.error ? data.space : null;
       for (const [label, value] of [
         ['Released', data.releaseDate],
         ['Developer', (data.developers || []).join(', ')],
         ['Publisher', (data.publishers || []).join(', ')],
         ['Genre', (data.genres || []).join(', ')],
-        ['Download', data.downloadSize],
+        [
+          'Size',
+          data.downloadSize || (storage?.required ? '~' + formatBytes(storage.required) : ''),
+        ],
+        ['DLC', data.availableDlcCount ? data.availableDlcCount + ' available' : ''],
+        ['Free space', storage && storage.free !== null ? formatBytes(storage.free) : ''],
       ])
         if (value && !/^unknown$/i.test(String(value))) {
           const group = node('div');
@@ -918,17 +917,30 @@
         control.setAttribute('aria-label', control.title);
         if (control.title === 'Uninstall') control.title = 'Uninstall (confirmation required)';
       }
+      // Destructive icon actions sit last, after Favorite and Open folder.
+      for (const control of primary.querySelectorAll('.detail-icon-action'))
+        if (/^(Uninstall|Remove from library)$/.test(control.getAttribute('aria-label')))
+          primary.append(control);
       intro.append(primary);
       const state = intro.querySelector('.detail-owned');
       if (state && data.lastPlayed) state.textContent += ' · Last played ' + date(data.lastPlayed);
       hero.append(image, intro);
-      content.append(hero, metadata);
+      // Below the hero: reading content on the left, quick facts on the right.
+      const body = node('div', undefined, 'detail-body');
+      const main = node('div', undefined, 'detail-main');
+      const aside = node('aside', undefined, 'detail-aside');
+      aside.setAttribute('aria-label', 'Game information');
+      if (metadata.children.length) aside.append(node('h2', 'Details'), metadata);
+      body.append(main);
+      if (aside.children.length) body.append(aside);
+      else body.classList.add('no-aside');
+      content.append(hero, body);
       if (data.description) {
         const about = node('section', undefined, 'detail-section game-overview');
-        about.append(node('h2', 'Overview'), node('p', data.description, 'game-description'));
-        content.append(about);
+        about.append(node('h2', 'About'), node('p', data.description, 'game-description'));
+        main.append(about);
       }
-      mountMedia(content, data);
+      mountMedia(main, data);
       const presentInstallations = data.installations.filter(
         (item) =>
           item.folderExists || !['not-installed', 'drive-unavailable'].includes(item.status),
@@ -940,20 +952,32 @@
         );
         for (const installation of presentInstallations) {
           const card = node('article', undefined, 'installation-card');
+          const location = node('div', undefined, 'installation-location');
+          const folderText = node('p', installation.folder, 'installation-folder');
+          folderText.title = installation.folder;
+          location.append(
+            folderText,
+            action(
+              'Open folder',
+              () => window.mamba.gameAction(installation.id, 'folder'),
+              'folder-open',
+              'secondary-button',
+            ),
+          );
+          const facts = [
+            installation.installedAt ? 'Installed ' + date(installation.installedAt) : '',
+            installation.version ? 'Version ' + installation.version : '',
+          ].filter(Boolean);
+          if (facts.length) location.append(node('p', facts.join(' · '), 'installation-facts'));
+          card.append(location);
           const details = node('dl', undefined, 'installation-fields');
-          for (const [label, value] of [
-            ['Game folder', installation.folder],
-            ['Startup file', installation.executable || 'No launcher selected'],
-            ...(installation.version ? [['Version', installation.version]] : []),
-            [
-              'Added',
-              installation.installedAt ? date(installation.installedAt) : 'Existing installation',
-            ],
-          ])
-            details.append(node('dt', label), node('dd', value));
+          details.append(
+            node('dt', 'Startup file'),
+            node('dd', installation.executable || 'No launcher selected'),
+          );
           const manage = node('details', undefined, 'manage-installation');
           const manageSummary = node('summary');
-          manageSummary.append(node('span', 'Manage Installation'), icon('chevron-down'));
+          manageSummary.append(node('span', 'Advanced options'), icon('chevron-down'));
           manage.append(manageSummary, details);
           const controls = node('div', undefined, 'game-actions');
           if (
@@ -993,13 +1017,6 @@
                   showToast('Startup file saved');
                 }
               },
-              'folder-open',
-            ),
-          );
-          controls.append(
-            action(
-              'Open folder',
-              () => window.mamba.gameAction(installation.id, 'folder'),
               'folder-open',
             ),
           );
@@ -1115,11 +1132,11 @@
           card.append(manage);
           section.append(card);
         }
-        content.append(section);
+        main.append(section);
       }
-      if (data.dlcs.length || data.demos.length || data.availableDlcCount) {
+      if (data.dlcs.length || data.demos.length) {
         const section = node('section', undefined, 'detail-section');
-        section.append(node('h2', 'Additional content'));
+        section.append(node('h2', 'Installed add-ons'));
         for (const item of [...data.dlcs, ...data.demos]) {
           const row = node('div', undefined, 'content-item');
           row.append(
@@ -1128,18 +1145,7 @@
           );
           section.append(row);
         }
-        section.append(
-          node(
-            'p',
-            data.dlcs.length +
-              ' installed DLC folders detected' +
-              (data.availableDlcCount
-                ? ' \u00b7 ' + data.availableDlcCount + ' DLC listed by Steam'
-                : ''),
-            'field-hint',
-          ),
-        );
-        content.append(section);
+        main.append(section);
       }
       if (data.catalogId) {
         const section = node('details', undefined, 'detail-section game-downloads');
@@ -1148,35 +1154,26 @@
         // games keep them tucked away until requested.
         section.open = !playable;
         const summary = node('summary');
-        const summaryLabel = node('h2', 'Available Downloads');
+        const summaryLabel = node('h2', playable ? 'Other versions' : 'Download');
         summary.append(summaryLabel, icon('chevron-down'));
         section.append(summary);
-        const hint = node('p', 'Checking your enabled download services\u2026', 'field-hint');
+        const hint = node('p', 'Finding downloads\u2026', 'field-hint');
         section.append(hint);
-        content.append(section);
-        if (data.space) {
-          const info = node(
-            'p',
-            data.space.error ||
-              [
-                data.space.free === null
-                  ? 'Free space unavailable'
-                  : formatBytes(data.space.free) + ' free',
-                data.space.required
-                  ? formatBytes(data.space.required) + ' estimated for download and setup'
-                  : 'Size will be checked when the download is prepared',
-              ].join(' \u00b7 '),
-            'storage-note',
-          );
-          section.append(info);
-        }
+        main.append(section);
+        if (data.space?.error) section.append(node('p', data.space.error, 'storage-note'));
         try {
           const resolved = await window.mamba.resolveGame(data.catalogId);
           if (token !== generation) return;
           hint.remove();
-          const versions = resolved?.options?.length || 0;
+          const versions = (resolved?.options || []).filter(
+            (option) => option.available && !option.traits.incompatible && !option.traits.partial,
+          ).length;
           summaryLabel.append(
-            node('small', versions === 1 ? '1 version' : versions + ' versions', 'downloads-count'),
+            node(
+              'small',
+              versions === 1 ? '1 ready' : versions ? versions + ' ready' : 'None ready',
+              'downloads-count',
+            ),
           );
           mountDownloadOptions(section, resolved, data);
         } catch (error) {
