@@ -158,7 +158,6 @@
   $('#connection-title').closest('.settings-card').append($('#cached-only').closest('.switch-row'));
   document.querySelector('label[for="transfer-timeout"]').textContent =
     'Preparation timeout (minutes)';
-  nav.children[3].prepend($('#key-visibility .lucide-eye').cloneNode(true));
   const switches = {};
   function serviceSwitch(id, title, description) {
     const row = node('label', undefined, 'switch-row service-switch');

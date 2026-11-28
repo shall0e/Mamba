@@ -1000,6 +1000,29 @@ class Downloads extends EventEmitter {
     });
     this.pump().catch((error) => this.emit('failure', error));
   }
+  // Completes downloads left at "needs setup" once the library confirms the game is installed
+  // with a launcher, so Activity and the details page stop asking for setup.
+  async settleSetup(installations = []) {
+    const installed = new Set(
+      installations
+        .filter((item) => item?.folder && item.status === 'installed' && item.executable)
+        .map((item) => path.resolve(item.folder).toLowerCase()),
+    );
+    for (const job of this.jobs)
+      if (
+        job.status === 'needs-setup' &&
+        !job.externalSetup &&
+        !this.controllers.has(job.id) &&
+        job.folder &&
+        installed.has(path.resolve(job.folder).toLowerCase())
+      )
+        await this.update(job, {
+          status: 'completed',
+          progress: 100,
+          message: 'Installed',
+          error: null,
+        });
+  }
   async setupState(id, state) {
     const job = this.jobs.find((item) => item.id === id);
     if (!job || !['needs-setup', 'installing'].includes(job.status))
@@ -1615,7 +1638,7 @@ class Downloads extends EventEmitter {
     });
     await this.checkpoint(job, 'finalizing');
     await require('./game-helper.cjs').installGameHelper(destination);
-    let found = await detect(destination);
+    let found = await detect(destination, { name: job.name });
     let status =
       found.installer && !job.recovery.installerFinished
         ? 'needs-setup'

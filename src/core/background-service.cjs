@@ -129,6 +129,10 @@ class BackgroundService {
               (game) => !game.steamLibrary || game.folder || game.installations?.length,
             );
           this.emit('library:changed', this.library.items);
+          // Setup finished outside the download (ADD-GAME.cmd or a launcher choice).
+          this.downloads
+            ?.settleSetup(this.library.installations || this.library.items)
+            .catch(() => {});
           return this.library.items;
         })
         .finally(() => {

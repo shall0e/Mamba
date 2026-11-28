@@ -414,3 +414,35 @@ test('a retry after a failed folder cleanup reuses the finished extraction', asy
   const left = await fs.readdir(payload);
   assert.ok(!left.some((name) => /^\.mamba-(?:extracted|flatten)/.test(name)), left.join(', '));
 });
+
+test('the executable named after the game wins over test and helper builds', async (t) => {
+  const { detect } = require('../src/core/library.cjs');
+  const dir = await folder(t);
+  const game = path.join(dir, 'Teardown');
+  await fs.mkdir(game);
+  await fs.writeFile(path.join(game, 'teardown.exe'), Buffer.alloc(3000));
+  await fs.writeFile(path.join(game, 'teardown_modtest.exe'), Buffer.alloc(2990));
+  await fs.writeFile(path.join(game, 'crashpad_handler.exe'), Buffer.alloc(500));
+  const found = await detect(game);
+  assert.equal(found.confidence, 'high');
+  assert.equal(path.basename(found.executable), 'teardown.exe');
+});
+
+test('downloads waiting for setup complete once the library reports the game installed', async () => {
+  const { Downloads } = require('../src/core/downloads.cjs');
+  const queue = new Downloads(os.tmpdir(), () => ({}), {}, {});
+  queue.persist = async () => {};
+  const waiting = { id: 'a', status: 'needs-setup', folder: 'D:/Games/Teardown' };
+  const other = { id: 'b', status: 'needs-setup', folder: 'D:/Games/Other' };
+  queue.jobs.push(waiting, other);
+  await queue.settleSetup([
+    {
+      folder: 'd:/games/teardown',
+      status: 'installed',
+      executable: 'D:/Games/Teardown/teardown.exe',
+    },
+    { folder: 'D:/Games/Other', status: 'needs-setup', executable: null },
+  ]);
+  assert.equal(waiting.status, 'completed');
+  assert.equal(other.status, 'needs-setup');
+});

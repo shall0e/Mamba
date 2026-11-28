@@ -218,8 +218,25 @@ async function flatten(root) {
   }
   return moves;
 }
-async function detect(root) {
+async function detect(root, { name } = {}) {
   const files = await walk(root);
+  // The game's own name (folder or title) identifies its main executable among helpers.
+  const simple = (value) =>
+    String(value || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, '');
+  const titles = [name, path.basename(root)].map(simple).filter((value) => value.length >= 3);
+  const matchesTitle = (file) => {
+    const base = simple(
+      path
+        .basename(file, path.extname(file))
+        .replace(/(?:[-_ ]?(?:x64|win64|dx1[12]|vulkan))+$/i, ''),
+    );
+    return (
+      base.length >= 3 &&
+      titles.some((title) => title === base || title.startsWith(base) || base.startsWith(title))
+    );
+  };
   const installer =
     files.find((file) =>
       /(^|[-_. ])(setup|install|installer)([-_. ].*)?\.exe$/i.test(path.basename(file)),
@@ -244,7 +261,13 @@ async function detect(root) {
         (/shipping\.exe$/i.test(file) ? 30 : 0) +
         (path.dirname(file) === root ? 15 : 0) -
         (/launcher/i.test(path.basename(file)) ? 5 : 0) -
-        (/(?:_dev|editor|server)\.exe$/i.test(file) ? 40 : 0),
+        (/(?:_dev|editor|server)\.exe$/i.test(file) ? 40 : 0) -
+        (/(?:mod[-_ ]?test|[-_ ]test|benchmark|handler|helper|config|settings|tools?)\.exe$/i.test(
+          file,
+        )
+          ? 30
+          : 0) +
+        (matchesTitle(file) ? 25 : 0),
     })),
   );
   ranked.sort((a, b) => b.score - a.score || b.size - a.size);

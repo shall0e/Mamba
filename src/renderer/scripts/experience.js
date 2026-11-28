@@ -1,6 +1,8 @@
 (() => {
   const $ = (selector) => document.querySelector(selector);
   let currentDetail = null,
+    detailRequest = null,
+    detailSignature = '',
     generation = 0,
     availability = 'all',
     sort = 'name',
@@ -73,6 +75,10 @@
     await window.mamba.gameAction(game.id, 'play');
     await refreshLibrary();
   }
+  const installSignature = (data) => {
+    const local = window.MambaPresence.installed(installedGames, data);
+    return local ? [local.id, local.status, local.executable || ''].join('|') : '';
+  };
   function renderLibrary(games) {
     installedGames = Array.isArray(games)
       ? games.filter((game) => game && typeof game.name === 'string')
@@ -82,6 +88,18 @@
       const game = installedGames.find((g) => g.id === currentDetail.libraryId);
       const label = $('#game-content .detail-main-action.play-button .button-label');
       if (game && label) label.textContent = game.running ? 'Running' : 'Play';
+    }
+    // Redraw an open details page when its install state changes (for example when setup
+    // finishes in ADD-GAME.cmd), instead of leaving "Setup required" on screen.
+    if (currentDetail && detailRequest && !$('#game-page').hidden) {
+      const signature = installSignature(currentDetail);
+      if (signature !== detailSignature) {
+        detailSignature = signature;
+        const scroll = $('#game-page').scrollTop;
+        openGame(detailRequest, window.MambaExperience.origin).then(() => {
+          $('#game-page').scrollTop = scroll;
+        });
+      }
     }
     const eligible = installedGames.filter(
       (game) => showUnknown || window.MambaPresence.confirmedGame(game),
@@ -703,6 +721,8 @@
       const data = await window.mamba.details(game.id);
       if (token !== generation) return;
       currentDetail = data;
+      detailRequest = game;
+      detailSignature = installSignature(data);
       loading.remove();
       title.remove();
       window.MambaArtwork.get(data.libraryId || data.catalogId || data.id, data.cover)

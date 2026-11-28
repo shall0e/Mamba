@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.6.5
+
+- Fixed games finished through ADD-GAME.cmd or a launcher choice still showing Setup required: the open details page now refreshes and the download in Activity completes.
+- Launcher detection prefers the executable named after the game over test, mod-tool and helper builds, so more games install without asking.
+- Fixed the Appearance settings category showing two eye icons.
+
 ## 1.6.4
 
 - Stored ZIPs from TorBox (how it packages large torrents) are written straight into the game folder while downloading, with every file CRC-checked, so there is no separate extraction pass.
