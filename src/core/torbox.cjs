@@ -142,6 +142,19 @@ class TorBox {
     });
     return Array.isArray(result) ? result.find((item) => String(item.id) === String(id)) : result;
   }
+  async list(kind, signal) {
+    const result = await this.request(`/${kind}/mylist`, { query: { bypass_cache: true }, signal });
+    if (!Array.isArray(result)) throw new Error('TorBox returned an invalid transfer list.');
+    return result;
+  }
+  async remove(kind, id, signal) {
+    const torrents = kind === 'torrents';
+    return this.request(`/${kind}/${torrents ? 'controltorrent' : 'controlwebdownload'}`, {
+      method: 'POST',
+      body: JSON.stringify({ [torrents ? 'torrent_id' : 'webdl_id']: id, operation: 'delete' }),
+      signal,
+    });
+  }
   async downloadLink(kind, id, fileId, signal) {
     const result = await this.request(`/${kind}/requestdl`, {
       query: {

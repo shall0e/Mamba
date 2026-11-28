@@ -62,12 +62,15 @@ function chooseService(link, config, requested) {
       (id !== 'realdebrid' || config.realDebridApiKey),
   );
   if (!hostAllowed(link.uri, config)) throw Error('This download host is disabled in Settings.');
+  // TorBox is always used when it can serve the release; other services are a last resort.
   const selected =
     requested && requested !== 'auto'
       ? requested
-      : services.includes(config.preferredDownloadService)
-        ? config.preferredDownloadService
-        : services[0];
+      : services.includes('torbox')
+        ? 'torbox'
+        : services.includes(config.preferredDownloadService)
+          ? config.preferredDownloadService
+          : services[0];
   if (!selected || !services.includes(selected))
     throw Error('Enable a compatible download service in Settings.');
   return selected;

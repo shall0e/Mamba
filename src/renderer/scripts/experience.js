@@ -347,7 +347,8 @@
           services.map((id) => [id, names[id] || id]),
         );
         const preferred = downloadPreferences.preferredDownloadService;
-        if (services.includes(preferred)) method.value = preferred;
+        if (services.includes('torbox')) method.value = 'torbox';
+        else if (services.includes(preferred)) method.value = preferred;
         if (services.length > 1 && usable(option)) controls.append(method);
         const existing = recentJobs.find(
           (job) =>

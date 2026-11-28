@@ -115,6 +115,139 @@ test('one-click download resolves once and uses the selected release and link', 
   assert.equal(resolutions, 1);
   assert.deepEqual(selected, ['release', 2, 'Portal', 'direct']);
 });
+test('automatic download samples equivalent direct mirrors and keeps the fastest', async () => {
+  const uris = [
+    'https://slow.test/game.zip',
+    'https://fast.test/game.zip',
+    'https://dead.test/game.zip',
+  ];
+  const option = (linkIndex, score = 3000, extra = {}) => ({
+    gameId: 'release',
+    linkIndex,
+    available: true,
+    services: ['direct'],
+    traits: { portable: true, installer: false, score },
+    ...extra,
+  });
+  const options = [option(0), option(1, 2900), option(2), option(3, 1000)];
+  const fetched = [];
+  const transport = async (url, init = {}) => {
+    fetched.push([init.method || 'GET', new URL(url).hostname]);
+    if (url.includes('dead')) throw Error('offline');
+    if (init.method === 'HEAD') return new Response(null, { headers: { 'content-length': '10' } });
+    const slow = url.includes('slow');
+    const body = new ReadableStream({
+      async pull(controller) {
+        await new Promise((resolve) => setTimeout(resolve, slow ? 40 : 1));
+        controller.enqueue(new Uint8Array(1024 * 1024));
+      },
+    });
+    return new Response(body);
+  };
+  let selected;
+  const downloads = new Downloads(
+    '.',
+    () => ({ enabledDownloadServices: ['direct'] }),
+    {
+      byId: new Map([
+        [
+          'release',
+          { links: [...uris, 'https://other.test/game.zip'].map((uri) => ({ uri, services: [] })) },
+        ],
+      ]),
+      resolveGame: async () => ({ name: 'Portal', options, best: options[0] }),
+    },
+    {},
+    { transport },
+  );
+  downloads.start = async (...args) => {
+    selected = args;
+    return 'job';
+  };
+  await downloads.startBest('game');
+  assert.deepEqual(selected, ['release', 1, 'Portal', 'direct']);
+  assert.ok(!fetched.some(([, host]) => host === 'other.test'), 'lower tier is not probed');
+});
+test('automatic download speed-tests cached TorBox releases and removes probe transfers', async () => {
+  const option = (linkIndex) => ({
+    gameId: 'release',
+    linkIndex,
+    available: true,
+    cached: true,
+    services: ['torbox', 'direct'],
+    traits: { portable: true, installer: false, score: 8000 },
+  });
+  const options = [option(0), option(1), option(2)];
+  const removed = [];
+  const created = [];
+  const torbox = {
+    list: async (kind) => (kind === 'torrents' ? [{ id: 'mine-2' }] : []),
+    create: async (uri, cachedOnly) => {
+      assert.equal(cachedOnly, true, 'probes never queue uncached transfers');
+      const id = uri.includes('two') ? 'mine-2' : 'probe-' + created.length;
+      created.push(id);
+      return { kind: 'torrents', id };
+    },
+    info: async (_kind, id) => ({ download_finished: true, files: [{ id: 0, size: 10 }] }),
+    downloadLink: async (_kind, id) => 'https://cdn.test/' + id,
+    remove: async (kind, id) => removed.push(kind + ':' + id),
+  };
+  const transport = async (url) => {
+    const slow = !url.includes('mine-2');
+    return new Response(
+      new ReadableStream({
+        async pull(controller) {
+          await new Promise((resolve) => setTimeout(resolve, slow ? 40 : 1));
+          controller.enqueue(new Uint8Array(1024 * 1024));
+        },
+      }),
+    );
+  };
+  let selected;
+  const magnet = (name) => 'magnet:?xt=urn:btih:' + name.padEnd(40, '0').replace(/[^a-f0-9]/g, 'a');
+  const downloads = new Downloads(
+    '.',
+    () => ({ torboxApiKey: 'key', enabledDownloadServices: ['torbox', 'direct'] }),
+    {
+      byId: new Map([
+        [
+          'release',
+          {
+            links: ['one', 'two', 'three'].map((name) => ({
+              uri: name === 'two' ? 'https://host.test/two.zip' : magnet(name),
+              services: ['torbox'],
+              cached: true,
+            })),
+          },
+        ],
+      ]),
+      resolveGame: async () => ({ name: 'Portal', options, best: options[0] }),
+    },
+    {},
+    { transport, apiFactory: () => torbox },
+  );
+  downloads.start = async (...args) => {
+    selected = args;
+    return 'job';
+  };
+  await downloads.startBest('game');
+  assert.deepEqual(selected, ['release', 1, 'Portal', 'torbox']);
+  assert.equal(created.length, 3);
+  assert.deepEqual(removed.sort(), ['torrents:probe-0', 'torrents:probe-2']);
+});
+test('TorBox is chosen whenever it can serve a release', () => {
+  const { chooseService } = require('../src/core/download-services.cjs');
+  const config = {
+    torboxApiKey: 'key',
+    realDebridApiKey: 'rd',
+    enabledDownloadServices: ['torbox', 'realdebrid', 'direct'],
+    preferredDownloadService: 'direct',
+  };
+  const link = { uri: 'https://host.test/game.zip', services: ['realdebrid', 'torbox'] };
+  assert.equal(chooseService(link, config), 'torbox');
+  assert.equal(chooseService(link, config, 'realdebrid'), 'realdebrid');
+  assert.equal(chooseService({ ...link, services: ['realdebrid'] }, config), 'direct');
+});
 test('unavailable game does not start a download', async () => {
   const downloads = new Downloads(
     '.',

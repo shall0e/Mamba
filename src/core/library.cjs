@@ -368,8 +368,6 @@ async function extractArchive(
   const args = [`-p${password || '__MAMBA_NO_ARCHIVE_PASSWORD__'}`];
   const listing = await run(seven, ['l', '-slt', ...args, '--', archive], { signal });
   validateArchiveListing(listing, destination);
-  if (!verifiedArchives?.has(archive))
-    await require('./verification.cjs').testArchive(archive, { signal, password });
   await fs.mkdir(destination, { recursive: true });
   const expanded = [...listing.matchAll(/^Size = (\d+)\r?$/gm)].reduce(
     (total, match) => total + Number(match[1]),
@@ -383,15 +381,26 @@ async function extractArchive(
       reserve: 256 * 1024 ** 2,
     });
   let tail = '';
-  await run(seven, ['x', '-y', '-aoa', '-bsp1', ...args, `-o${destination}`, '--', archive], {
-    signal,
-    onStdout: (chunk) => {
-      tail += chunk;
-      const matches = [...tail.matchAll(/(?:^|[\s\r\b])(\d{1,3})%/g)];
-      if (matches.length) onProgress?.(Math.min(100, Number(matches.at(-1)[1])));
-      tail = tail.slice(-32);
-    },
-  });
+  // Extraction verifies every entry's CRC, so a separate `7z t` pass is unnecessary.
+  // -mmt=on lets 7-Zip use all cores for formats with multithreaded decoders.
+  try {
+    await run(
+      seven,
+      ['x', '-y', '-aoa', '-bsp1', '-mmt=on', ...args, `-o${destination}`, '--', archive],
+      {
+        signal,
+        onStdout: (chunk) => {
+          tail += chunk;
+          const matches = [...tail.matchAll(/(?:^|[\s\r\b])(\d{1,3})%/g)];
+          if (matches.length) onProgress?.(Math.min(100, Number(matches.at(-1)[1])));
+          tail = tail.slice(-32);
+        },
+      },
+    );
+  } catch (cause) {
+    if (signal?.aborted) throw cause;
+    throw require('./verification.cjs').archiveError(cause, archive);
+  }
   onProgress?.(100);
   await walk(destination, 20);
 }
@@ -402,6 +411,31 @@ function archiveStarts(files) {
     return /\.(zip|7z|rar)$/i.test(name) || /\.(7z|zip)\.001$/i.test(name);
   });
 }
+// Mirrors a downloaded tree into the payload. Hard links make this instant on the same volume
+// while the downloaded originals stay intact for retries; other volumes or file systems
+// without link support fall back to copying.
+async function linkFile(from, to) {
+  try {
+    await fs.link(from, to);
+  } catch (error) {
+    if (error.code === 'EEXIST') throw error;
+    await fs.copyFile(from, to, require('node:fs').constants.COPYFILE_EXCL);
+  }
+}
+async function linkTree(from, to) {
+  const stat = await fs.lstat(from);
+  if (stat.isSymbolicLink()) throw Error('Symbolic links in game content are not supported.');
+  if (!stat.isDirectory()) return linkFile(from, to);
+  await fs.mkdir(to);
+  const entries = await fs.readdir(from);
+  // Bounded concurrency keeps large trees fast without exhausting file handles.
+  for (let start = 0; start < entries.length; start += 32)
+    await Promise.all(
+      entries
+        .slice(start, start + 32)
+        .map((name) => linkTree(path.join(from, name), path.join(to, name))),
+    );
+}
 async function copyArchiveSidecars(source, destination) {
   await fs.mkdir(destination, { recursive: true });
   for (const entry of await fs.readdir(source, { withFileTypes: true })) {
@@ -409,8 +443,7 @@ async function copyArchiveSidecars(source, destination) {
     const from = path.join(source, entry.name);
     const to = path.join(destination, entry.name);
     if (entry.isDirectory()) await copyArchiveSidecars(from, to);
-    else if (!/\.(?:zip|7z|rar|r\d+|(?:7z|zip)\.\d+)$/i.test(entry.name))
-      await fs.copyFile(from, to, require('node:fs').constants.COPYFILE_EXCL);
+    else if (!/\.(?:zip|7z|rar|r\d+|(?:7z|zip)\.\d+)$/i.test(entry.name)) await linkFile(from, to);
   }
 }
 async function unpack(downloads, payload, options, notify) {
@@ -423,11 +456,7 @@ async function unpack(downloads, payload, options, notify) {
     let copied = 0;
     for (const name of names) {
       if (/^\.mamba-transfer$/i.test(name)) continue;
-      await fs.cp(path.join(downloads, name), path.join(payload, name), {
-        recursive: true,
-        errorOnExist: true,
-        force: false,
-      });
+      await linkTree(path.join(downloads, name), path.join(payload, name));
       notify('Preparing game files', (++copied / names.length) * 100);
     }
   } else {

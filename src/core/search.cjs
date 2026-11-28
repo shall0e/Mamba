@@ -217,15 +217,36 @@ function optionTraits(option) {
   const version = match?.[1] || release.match(/\bbuild[ ._-]*(\d+(?:\.\d+)*)/i)?.[1] || '';
   const portable = /\b(portable|pre[ -]?installed|steam[ -]?rip)\b/i.test(release);
   const onlineFix = /\bonline[ ._-]*fix\b/i.test(release);
+  // Repacks from these groups (and anything labeled setup/installer) must run an installer.
+  const installer =
+    !portable &&
+    /\b(fitgirl|dodi|xatab|kaos|elamigos|r\.?g\.?[ ._-]*mechanics|decepticon|chovka|setup|installer|gog)\b/i.test(
+      release,
+    );
   const score =
     (incompatible ? -10000 : 0) +
     (partial ? -5000 : 0) +
     (option.cached ? 1000 : 0) +
-    (portable ? 1200 : 0) +
+    (portable ? 1200 : 0) -
+    (installer ? 600 : 0) +
     (english ? 100 : 0) -
     (russianOnly ? 100 : 0);
-  return { incompatible, partial, english, russianOnly, portable, onlineFix, version, score };
+  return {
+    incompatible,
+    partial,
+    english,
+    russianOnly,
+    portable,
+    installer,
+    onlineFix,
+    version,
+    score,
+  };
 }
+// Portable builds run without a setup step, so automatic selection strongly prefers them
+// unless the user explicitly chose a different release type.
+const PORTABLE_PRIORITY = 3000;
+const TORBOX_PRIORITY = 4000;
 function rankOptions(options, preferences = {}) {
   return options
     .map((option) => {
@@ -244,7 +265,11 @@ function rankOptions(options, preferences = {}) {
       };
       const preferredLanguage = language !== 'any' && patterns[language]?.test(option.release);
       if (preferredLanguage) traits.score += 1400;
+      // Releases TorBox can serve always outrank those needing another service.
+      if ((option.services || ['torbox']).includes('torbox')) traits.score += TORBOX_PRIORITY;
       const releaseType = preferences.preferredRelease || 'any';
+      if (traits.portable && ['any', 'portable'].includes(releaseType))
+        traits.score += PORTABLE_PRIORITY - 1200;
       const preferredRelease =
         releaseType === 'repack'
           ? /\brepack\b/i.test(option.release)
@@ -265,6 +290,7 @@ function rankOptions(options, preferences = {}) {
       ];
       if (traits.english) reasons.push('English / multilingual');
       if (traits.portable) reasons.push('Portable or pre-installed');
+      if (traits.installer) reasons.push('Requires running setup');
       if (traits.onlineFix) reasons.push('OnlineFix label from source; multiplayer unverified');
       if (traits.version) reasons.push(`Version ${traits.version}`);
       if (traits.partial) reasons.push('Update or add-on');

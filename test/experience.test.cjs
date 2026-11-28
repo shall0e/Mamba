@@ -101,6 +101,33 @@ test('language and release preferences guide ranking without hiding alternatives
   );
   assert.equal(rankOptions(options).length, 2);
 });
+test('automatic ranking prefers portable releases over setup repacks', () => {
+  const options = [
+    { release: 'Example [RUS] FitGirl Repack', cached: true, sources: ['a'] },
+    { release: 'Example DODI Repack', cached: true, sources: ['b'] },
+    { release: 'Example [RUS] Portable', sources: ['c'] },
+    { release: 'Example v1.2', sources: ['d'] },
+  ];
+  const ranked = rankOptions(options, { preferredLanguage: 'russian' });
+  assert.equal(ranked[0].release, options[2].release);
+  const dodi = ranked.find((option) => option.release.includes('DODI'));
+  assert.equal(dodi.traits.installer, true);
+  assert.ok(dodi.reasons.includes('Requires running setup'));
+  assert.equal(rankOptions(options)[0].release, options[2].release);
+  assert.ok(ranked.findIndex((option) => option.release.includes('v1.2')) > 0);
+});
+test('releases TorBox can serve outrank releases needing another service', () => {
+  const options = [
+    { release: 'Example Portable', services: ['direct'], sources: ['a'] },
+    { release: 'Example FitGirl Repack', services: ['torbox'], sources: ['b'] },
+    { release: 'Example Portable', services: ['torbox', 'direct'], sources: ['c'] },
+  ];
+  const ranked = rankOptions(options);
+  assert.deepEqual(
+    ranked.map((option) => option.sources[0]),
+    ['c', 'b', 'a'],
+  );
+});
 test('OnlineFix preference ranks labeled full games without claiming compatibility', () => {
   const options = [
     { release: 'Example [ENG] Portable', cached: true, sources: ['a'] },

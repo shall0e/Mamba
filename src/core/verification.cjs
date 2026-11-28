@@ -40,16 +40,19 @@ async function testArchive(file, { signal, password = '' } = {}) {
     );
   } catch (cause) {
     if (signal?.aborted) throw cause;
-    const passwordError = /password|encrypted/i.test(cause.message);
-    throw Object.assign(
-      Error(
-        passwordError
-          ? 'Archive password is incorrect. Check Settings.'
-          : 'Archive integrity check failed.',
-      ),
-      { cause, code: passwordError ? 'ARCHIVE_PASSWORD' : 'ARCHIVE_INVALID', file },
-    );
+    throw archiveError(cause, file);
   }
+}
+function archiveError(cause, file) {
+  const passwordError = /password|encrypted/i.test(cause.message);
+  return Object.assign(
+    Error(
+      passwordError
+        ? 'Archive password is incorrect. Check Settings.'
+        : 'Archive integrity check failed.',
+    ),
+    { cause, code: passwordError ? 'ARCHIVE_PASSWORD' : 'ARCHIVE_INVALID', file },
+  );
 }
 async function verifyDownloads(entries, options, notify = () => {}) {
   const { archiveStarts } = require('./library.cjs');
@@ -57,11 +60,8 @@ async function verifyDownloads(entries, options, notify = () => {}) {
     notify(`Checking file ${i + 1} of ${entries.length}`);
     await verifyFile(entries[i].target, entries[i], options.signal);
   }
-  const archives = archiveStarts(entries.map((entry) => entry.target));
-  for (let i = 0; i < archives.length; i++) {
-    notify(`Checking archive integrity ${i + 1} of ${archives.length}`);
-    await testArchive(archives[i], options);
-  }
-  return new Set(archives);
+  // Archive integrity is checked by 7-Zip's CRC validation during extraction instead of a
+  // separate full decompression pass; extraction failures are classified like testArchive's.
+  return new Set(archiveStarts(entries.map((entry) => entry.target)));
 }
-module.exports = { hashFile, verifyFile, testArchive, verifyDownloads };
+module.exports = { hashFile, verifyFile, testArchive, archiveError, verifyDownloads };

@@ -14,9 +14,63 @@ const { verifyDownloads } = require('./verification.cjs');
 const {
   chooseService,
   createService,
+  directKind,
   enabledServices,
   hostAllowed,
 } = require('./download-services.cjs');
+// 1fichier is excluded: resolving it starts a host-side wait timer for the real download.
+const PROBE_KINDS = ['https', 'pixeldrain', 'mega'];
+const PROBE_CANDIDATES = 3;
+const PROBE_SCORE_WINDOW = 250;
+const PROBE_BYTES = 4 * 1024 * 1024;
+const PROBE_SETUP_TIMEOUT = 15000;
+const PROBE_TIMEOUT = 6000;
+// Resolves a mirror's largest file to a download URL. Cached-only creation keeps TorBox from
+// queueing uncached probe transfers. The created transfer is reported for cleanup.
+async function prepareProbe(api, uri, transport = fetch) {
+  const probe = { transfer: null, url: null, fetch: api.downloadResponse?.bind(api) || transport };
+  const signal = AbortSignal.timeout(PROBE_SETUP_TIMEOUT);
+  try {
+    probe.transfer = await api.create(uri, true, signal);
+    const { kind, id } = probe.transfer;
+    const info = await api.info(kind, id, signal);
+    const file = [...(info?.files || [])].sort((a, b) => b.size - a.size)[0];
+    if (file && info.download_finished !== false)
+      probe.url = await api.downloadLink(kind, id, file.id, signal);
+  } catch {}
+  return probe;
+}
+// Measures throughput (bytes/ms, including the file server's time to first byte). Service
+// setup is excluded so API latency does not penalize a fast CDN. Failures report 0.
+async function measureProbe(probe, now = () => performance.now()) {
+  if (!probe.url) return 0;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT);
+  const started = now();
+  let received = 0;
+  try {
+    const response = await probe.fetch(probe.url, {
+      headers: { 'Accept-Encoding': 'identity' },
+      signal: controller.signal,
+    });
+    if (!response.ok || !response.body) return 0;
+    const reader = response.body.getReader();
+    try {
+      while (received < PROBE_BYTES) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        received += value.byteLength;
+      }
+    } finally {
+      reader.cancel().catch(() => {});
+    }
+  } catch {
+    if (!controller.signal.aborted) return 0;
+  } finally {
+    clearTimeout(timer);
+  }
+  return received / Math.max(1, now() - started);
+}
 const {
   within,
   safePath,
@@ -50,6 +104,289 @@ class RollingSpeed {
   }
 }
 
+// Large files are fetched over several ranged connections at once. Download services commonly
+// cap per-connection throughput, so parallel segments approach the full line speed.
+const SEGMENT_MIN = 32 * 1024 ** 2;
+const SEGMENT_SIZE = 16 * 1024 ** 2;
+const SEGMENT_CONNECTIONS = 8;
+const SEGMENT_IDLE = 60000;
+const transferMetadataPath = (destination) =>
+  path.join(
+    path.dirname(destination),
+    '.mamba-transfer',
+    createHash('sha256').update(path.basename(destination)).digest('hex') + '.json',
+  );
+async function readTransferMetadata(file) {
+  try {
+    return JSON.parse(await fs.readFile(file, 'utf8')) || {};
+  } catch (error) {
+    if (!(error instanceof SyntaxError) && error.code !== 'ENOENT') throw error;
+    return {};
+  }
+}
+const transientError = (error) =>
+  !!error.retryable ||
+  /terminated|fetch failed|ECONN|ETIMEDOUT|UND_ERR_|timed out/i.test(
+    `${error.message} ${error.code} ${error.cause?.code}`,
+  );
+const responseError = (response) =>
+  Object.assign(
+    new Error(
+      response.status === 200
+        ? 'Download server returned changed content'
+        : `File download failed (${response.status})`,
+    ),
+    {
+      status: response.status,
+      retryAfter: recovery.retryAfter(response.headers.get('retry-after')),
+      retryable: [408, 429, 500, 502, 503, 504].includes(response.status),
+      limited: [403, 429, 503].includes(response.status),
+    },
+  );
+// Returns true when finished, or false when the server cannot serve byte ranges (the caller
+// then falls back to a single stream). Completed segments are journaled so pauses, crashes and
+// retries resume without refetching them; the validator guards against changed content.
+async function downloadSegmented(url, destination, expected, signal, onProgress, transport, meter) {
+  const partial = destination + '.part';
+  const metadataFile = transferMetadataPath(destination);
+  await safePath(path.dirname(destination), metadataFile);
+  await safePath(path.dirname(destination), metadataFile + '.tmp');
+  const count = Math.ceil(expected / SEGMENT_SIZE);
+  const bounds = (index) => [
+    index * SEGMENT_SIZE,
+    Math.min(expected, (index + 1) * SEGMENT_SIZE) - 1,
+  ];
+  const length = (index) => bounds(index)[1] - bounds(index)[0] + 1;
+  let metadata = await readTransferMetadata(metadataFile);
+  const validator =
+    (typeof metadata.etag === 'string' && !metadata.etag.startsWith('W/') && metadata.etag) ||
+    (typeof metadata.lastModified === 'string' && metadata.lastModified) ||
+    null;
+  const resume =
+    metadata.mode === 'segmented' &&
+    metadata.total === expected &&
+    metadata.chunk === SEGMENT_SIZE &&
+    Array.isArray(metadata.done) &&
+    !!validator &&
+    !!(await fs.stat(partial).catch(() => null));
+  const done = new Set(
+    resume ? metadata.done.filter((i) => Number.isInteger(i) && i >= 0 && i < count) : [],
+  );
+  if (!resume) await fs.rm(partial, { force: true });
+  const pending = [...Array(count).keys()].filter((index) => !done.has(index));
+  if (!pending.length) {
+    await fs.rename(partial, destination);
+    onProgress(expected, expected, 0);
+    return true;
+  }
+  const controller = new AbortController();
+  const shared = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+  const request = async (index, conditional) => {
+    const [from, to] = bounds(index);
+    const idle = new AbortController();
+    let timer;
+    const touch = () => {
+      clearTimeout(timer);
+      timer = setTimeout(
+        () =>
+          idle.abort(Object.assign(Error('Download connection timed out'), { code: 'ETIMEDOUT' })),
+        SEGMENT_IDLE,
+      );
+      timer.unref?.();
+    };
+    touch();
+    try {
+      const response = await transport(url, {
+        signal: AbortSignal.any([shared, idle.signal]),
+        headers: {
+          'Accept-Encoding': 'identity',
+          Range: `bytes=${from}-${to}`,
+          ...(conditional && validator ? { 'If-Range': validator } : {}),
+        },
+      });
+      return { index, response, touch, stop: () => clearTimeout(timer), idle, from, to };
+    } catch (error) {
+      clearTimeout(timer);
+      if (idle.signal.aborted && !shared.aborted) throw idle.signal.reason;
+      throw error;
+    }
+  };
+  const discard = async (segment) => {
+    segment.stop();
+    await segment.response.body?.cancel().catch(() => {});
+  };
+  const matches = (segment) => {
+    const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(
+      segment.response.headers.get('content-range') || '',
+    );
+    const encoding = segment.response.headers.get('content-encoding');
+    return (
+      segment.response.status === 206 &&
+      !!segment.response.body &&
+      (!encoding || encoding === 'identity') &&
+      !!range &&
+      Number(range[1]) === segment.from &&
+      Number(range[2]) === segment.to &&
+      Number(range[3]) === expected
+    );
+  };
+  // The first segment request doubles as the capability check.
+  const first = await request(pending[0], resume);
+  if (!first.response.ok || !first.response.body) {
+    await discard(first);
+    if ([416, 501].includes(first.response.status)) return false;
+    throw responseError(first.response);
+  }
+  if (
+    /text\/html|application\/(?:json|xhtml)/i.test(first.response.headers.get('content-type') || '')
+  ) {
+    await discard(first);
+    return false;
+  }
+  if (!matches(first)) {
+    await discard(first);
+    // A full response to a conditional resume means the content changed: start over cleanly.
+    if (resume && first.response.status === 200) {
+      await fs.rm(partial, { force: true });
+      await fs.rm(metadataFile, { force: true });
+      return downloadSegmented(url, destination, expected, signal, onProgress, transport, meter);
+    }
+    return false;
+  }
+  const etag = first.response.headers.get('etag');
+  if (resume && metadata.etag && etag && metadata.etag !== etag) {
+    await discard(first);
+    throw new Error('Download server returned changed content');
+  }
+  metadata = {
+    mode: 'segmented',
+    etag: etag && !etag.startsWith('W/') ? etag : resume ? metadata.etag : null,
+    lastModified:
+      first.response.headers.get('last-modified') || (resume ? metadata.lastModified : null),
+    total: expected,
+    chunk: SEGMENT_SIZE,
+  };
+  let saving = Promise.resolve();
+  const save = () =>
+    (saving = saving
+      .catch(() => {})
+      .then(() => atomicJson(metadataFile, { ...metadata, done: [...done] })));
+  let handle;
+  try {
+    await fs.mkdir(path.dirname(metadataFile), { recursive: true });
+    await save();
+    handle = await fs.open(partial, resume ? 'r+' : 'w');
+  } catch (error) {
+    await discard(first);
+    await handle?.close().catch(() => {});
+    throw error;
+  }
+  let received = [...done].reduce((sum, index) => sum + length(index), 0);
+  onProgress(received, expected, 0);
+  const ticker = setInterval(() => onProgress(received, expected, meter.add()), 1000);
+  const transfer = async (segment) => {
+    const { response, touch, idle, from, to } = segment;
+    let position = from;
+    const reader = response.body.getReader();
+    try {
+      while (true) {
+        const { done: finished, value } = await reader.read();
+        if (finished) break;
+        if (position + value.byteLength > to + 1)
+          throw new Error('Download response exceeds expected size');
+        touch();
+        await handle.write(value, 0, value.byteLength, position);
+        position += value.byteLength;
+        received += value.byteLength;
+        onProgress(received, expected, meter.add(value.byteLength));
+      }
+    } catch (error) {
+      received -= position - from;
+      reader.cancel().catch(() => {});
+      if (idle.signal.aborted && !shared.aborted) throw idle.signal.reason;
+      throw error;
+    } finally {
+      segment.stop();
+    }
+    if (position !== to + 1) {
+      received -= position - from;
+      throw Object.assign(new Error('Download segment was incomplete'), { retryable: true });
+    }
+    done.add(segment.index);
+    save().catch(() => {});
+  };
+  const fetchSegment = async (index) => {
+    const segment = await request(index, true);
+    if (!matches(segment)) {
+      await discard(segment);
+      throw responseError(segment.response);
+    }
+    await transfer(segment);
+  };
+  const queue = pending.slice(1);
+  let workers = 0;
+  const worker = async () => {
+    workers++;
+    try {
+      while (queue.length) {
+        shared.throwIfAborted();
+        const index = queue.shift();
+        for (let attempt = 0; ; attempt++) {
+          try {
+            await fetchSegment(index);
+            break;
+          } catch (error) {
+            if (shared.aborted) throw error;
+            // Hosts that limit connections: hand the segment to the remaining workers.
+            if (workers > 1 && (error.limited || transientError(error))) {
+              queue.unshift(index);
+              return;
+            }
+            if (!transientError(error) || attempt >= 3) throw error;
+            await delay(500 * (attempt + 1), shared);
+          }
+        }
+      }
+    } finally {
+      workers--;
+    }
+  };
+  const fail = (error) => {
+    controller.abort(error);
+    throw error;
+  };
+  try {
+    const tasks = [
+      transfer(first).catch((error) => {
+        if (shared.aborted || !transientError(error)) fail(error);
+        queue.push(first.index);
+      }),
+      ...Array.from({ length: Math.min(SEGMENT_CONNECTIONS - 1, queue.length) }, () =>
+        worker().catch(fail),
+      ),
+    ];
+    const results = await Promise.allSettled(tasks);
+    const failure = results.find((result) => result.status === 'rejected');
+    if (failure) throw signal?.aborted ? signal.reason : controller.signal.reason || failure.reason;
+    // Segments re-queued after the other workers finished are completed here.
+    if (queue.length) await worker();
+  } finally {
+    clearInterval(ticker);
+    await handle.close().catch(() => {});
+    await saving.catch(() => {});
+  }
+  signal?.throwIfAborted();
+  if (done.size !== count || (await fs.stat(partial)).size !== expected)
+    throw Object.assign(new Error('Download was incomplete; retry to resume it'), {
+      code: 'DOWNLOAD_INCOMPLETE',
+      retryable: true,
+    });
+  await save();
+  await fs.rename(partial, destination);
+  onProgress(expected, expected, meter.add());
+  return true;
+}
+
 async function downloadFile(
   url,
   destination,
@@ -58,6 +395,7 @@ async function downloadFile(
   onProgress,
   transport = fetch,
   meter = new RollingSpeed(),
+  { segmented = false } = {},
 ) {
   for (let attempt = 0; ; attempt++) {
     signal?.throwIfAborted();
@@ -70,6 +408,7 @@ async function downloadFile(
         onProgress,
         transport,
         meter,
+        segmented,
       );
     } catch (cause) {
       if (signal?.aborted) throw cause;
@@ -103,7 +442,16 @@ async function downloadFile(
   }
 }
 
-async function downloadAttempt(url, destination, expected, signal, onProgress, transport, meter) {
+async function downloadAttempt(
+  url,
+  destination,
+  expected,
+  signal,
+  onProgress,
+  transport,
+  meter,
+  segmented,
+) {
   const partial = destination + '.part';
   await fs.mkdir(path.dirname(destination), { recursive: true });
   await safePath(path.dirname(destination), destination);
@@ -117,17 +465,24 @@ async function downloadAttempt(url, destination, expected, signal, onProgress, t
     onProgress(finished.size, expected);
     return;
   }
+  const metadataFile = transferMetadataPath(destination);
+  await safePath(path.dirname(destination), metadataFile);
+  const journal = await readTransferMetadata(metadataFile);
+  if (segmented && expected >= SEGMENT_MIN && (!start || journal.mode === 'segmented')) {
+    if (await downloadSegmented(url, destination, expected, signal, onProgress, transport, meter))
+      return;
+  }
+  // A segmented journal cannot be resumed as a single stream; its partial file is sparse.
+  if (journal.mode === 'segmented' || (segmented && expected >= SEGMENT_MIN && !start)) {
+    await fs.rm(partial, { force: true });
+    await fs.rm(metadataFile, { force: true });
+    start = 0;
+  }
   if (expected > 0 && start === expected) {
     await fs.rename(partial, destination);
     onProgress(start, expected);
     return;
   }
-  const metadataFile = path.join(
-    path.dirname(destination),
-    '.mamba-transfer',
-    createHash('sha256').update(path.basename(destination)).digest('hex') + '.json',
-  );
-  await safePath(path.dirname(destination), metadataFile);
   await safePath(path.dirname(destination), metadataFile + '.tmp');
   let metadata = {};
   try {
@@ -470,16 +825,83 @@ class Downloads extends EventEmitter {
     const task = this.catalog.resolveGame(id).then(async (game) => {
       if (!game.best)
         throw new Error(game.message || 'No compatible download is currently available.');
-      const link = this.catalog.byId.get(game.best.gameId)?.links[game.best.linkIndex];
-      const service = chooseService(
-        { ...link, services: game.best.services },
-        await this.getConfig(),
-      );
-      return this.start(game.best.gameId, game.best.linkIndex, game.name, service);
+      const config = await this.getConfig();
+      const best = await this.fastestEquivalent(game, config);
+      const link = this.catalog.byId.get(best.gameId)?.links[best.linkIndex];
+      const service = chooseService({ ...link, services: best.services }, config);
+      return this.start(best.gameId, best.linkIndex, game.name, service);
     });
     this.bestPending.set(id, task);
     task.finally(() => this.bestPending.delete(id)).catch(() => {});
     return task;
+  }
+  // Among releases ranked equivalently to the resolver's best (same service, portable/setup
+  // class, language and completeness), sample a few mirrors and keep the fastest one.
+  // Cached TorBox releases are probed through temporary cached-only transfers, which are
+  // removed afterwards unless they already existed in the account.
+  async fastestEquivalent(game, config) {
+    const best = game.best;
+    if (!Array.isArray(game.options) || !best.traits) return best;
+    const probeable = (option) => {
+      const link = this.catalog.byId.get(option.gameId)?.links[option.linkIndex];
+      if (!link) return null;
+      let service;
+      try {
+        service = chooseService({ ...link, services: option.services }, config);
+      } catch {
+        return null;
+      }
+      if (service === 'torbox' && option.cached) return { uri: link.uri, service };
+      if (service === 'direct' && PROBE_KINDS.includes(directKind(link.uri)))
+        return { uri: link.uri, service };
+      return null;
+    };
+    const target = probeable(best);
+    if (!target) return best;
+    const pool = game.options
+      .filter(
+        (option) =>
+          option.available &&
+          !option.traits.incompatible &&
+          !option.traits.partial &&
+          option.traits.portable === best.traits.portable &&
+          option.traits.installer === best.traits.installer &&
+          option.traits.score >= best.traits.score - PROBE_SCORE_WINDOW &&
+          probeable(option)?.service === target.service,
+      )
+      .slice(0, PROBE_CANDIDATES);
+    if (pool.length < 2) return best;
+    const torbox = target.service === 'torbox' ? this.apiFactory(config.torboxApiKey) : null;
+    const existing = new Set();
+    // Without a reliable account listing, cleanup could remove the user's own transfers.
+    if (torbox)
+      try {
+        for (const kind of ['torrents', 'webdl'])
+          for (const item of await torbox.list(kind)) existing.add(kind + ':' + item.id);
+      } catch {
+        return best;
+      }
+    // TorBox requests are paced per client, so its probes are prepared one at a time; all
+    // mirrors are then measured concurrently so each sees the same network conditions.
+    const prepare = (option) => {
+      const { uri } = probeable(option);
+      return prepareProbe(
+        torbox || createService('direct', config, this.fetch, uri),
+        uri,
+        this.fetch,
+      );
+    };
+    const probes = [];
+    if (torbox) for (const option of pool) probes.push(await prepare(option));
+    else probes.push(...(await Promise.all(pool.map(prepare))));
+    const speeds = await Promise.all(probes.map((probe) => measureProbe(probe)));
+    if (torbox)
+      for (const { transfer } of probes)
+        if (transfer && !existing.has(transfer.kind + ':' + transfer.id))
+          await torbox.remove(transfer.kind, transfer.id).catch(() => {});
+    let index = speeds.indexOf(Math.max(...speeds));
+    if (!(speeds[index] > 0)) index = 0;
+    return pool[index];
   }
   async start(gameId, option = 0, displayName, requestedService, installRoot) {
     const game = this.catalog.byId.get(gameId);
@@ -1026,6 +1448,8 @@ class Downloads extends EventEmitter {
             },
             api.downloadResponse ? api.downloadResponse.bind(api) : this.fetch,
             meter,
+            // MEGA streams are decrypted sequentially and cannot be split into ranges.
+            { segmented: !api.downloadResponse },
           );
           if (api.verifyFile) await api.verifyFile(target, file.id, signal);
           previous += Number(file.size || 0);
@@ -1046,13 +1470,7 @@ class Downloads extends EventEmitter {
         progress: 100,
       });
       let verifiedArchives;
-      try {
-        verifiedArchives = await verifyDownloads(
-          entries,
-          { signal, password: config.archivePassword || '' },
-          (message) => this.update(job, { message }, true).catch(() => {}),
-        );
-      } catch (error) {
+      const repairOrThrow = async (error) => {
         const damaged = entries.find((entry) => entry.target === error.file);
         // Multipart archive damage cannot safely be attributed to a single volume.
         const repairable =
@@ -1079,6 +1497,15 @@ class Downloads extends EventEmitter {
           );
         }
         throw error;
+      };
+      try {
+        verifiedArchives = await verifyDownloads(
+          entries,
+          { signal, password: config.archivePassword || '' },
+          (message) => this.update(job, { message }, true).catch(() => {}),
+        );
+      } catch (error) {
+        await repairOrThrow(error);
       }
       await this.checkpoint(job, 'extracting', { lastCompletedPhase: 'verifying' });
       await this.update(job, {
@@ -1095,6 +1522,7 @@ class Downloads extends EventEmitter {
               recursive: true,
               force: true,
             });
+        // Corruption in a downloaded archive surfaces here (7-Zip CRC checks during extraction).
         const found = await unpack(
           raw,
           payload,
@@ -1102,7 +1530,12 @@ class Downloads extends EventEmitter {
           (message, progress) => {
             this.update(job, { message, progress: progress ?? null }, true).catch(() => {});
           },
-        );
+        ).catch(async (error) => {
+          if (signal.aborted) throw error;
+          if (error.code === 'ARCHIVE_INVALID')
+            await this.checkpoint(job, 'verifying', { lastCompletedPhase: 'downloading' });
+          return repairOrThrow(error);
+        });
         signal.throwIfAborted();
         await atomicJson(path.join(payload, '.mamba-game.json'), {
           name: job.name,
@@ -1300,4 +1733,4 @@ class Downloads extends EventEmitter {
     for (const controller of this.controllers.values()) controller.abort();
   }
 }
-module.exports = { Downloads, downloadFile, RollingSpeed };
+module.exports = { Downloads, downloadFile, RollingSpeed, prepareProbe, measureProbe };
