@@ -80,6 +80,8 @@ const {
   detect,
   finalizeInstallation,
   atomicJson,
+  move,
+  extractionComplete,
 } = require('./library.cjs');
 
 class RollingSpeed {
@@ -104,6 +106,7 @@ class RollingSpeed {
   }
 }
 
+const { downloadStoredZip, storedZipComplete } = require('./zip-stream.cjs');
 // Large files are fetched over several ranged connections at once. Download services commonly
 // cap per-connection throughput, so parallel segments approach the full line speed.
 const SEGMENT_MIN = 32 * 1024 ** 2;
@@ -1292,6 +1295,14 @@ class Downloads extends EventEmitter {
       if (localReady)
         for (const file of savedFiles) {
           const target = await safePath(job.root, within(raw, path.join(raw, file.name)));
+          if (file.unzipped) {
+            if (!(await storedZipComplete(transferMetadataPath(target)))) {
+              localReady = false;
+              break;
+            }
+            entries.push({ ...file, target });
+            continue;
+          }
           const stat = await fs.stat(target).catch(() => null);
           if (!stat?.isFile() || (file.size > 0 && stat.size !== file.size)) {
             localReady = false;
@@ -1427,35 +1438,73 @@ class Downloads extends EventEmitter {
             message: `Downloading ${path.basename(relative)}`,
             total,
           });
+          const report = (received, _total, speed) => {
+            this.update(
+              job,
+              {
+                received: previous + received,
+                total,
+                speed,
+                progress: total
+                  ? Math.min(99, Math.floor(((previous + received) / total) * 100))
+                  : 0,
+              },
+              true,
+            ).catch(() => {});
+          };
+          // MEGA streams are decrypted sequentially and cannot be split into ranges.
+          const ranged = !api.downloadResponse;
+          const unzipFolder = target.replace(/\.zip$/i, '');
+          // Stored ZIPs (how TorBox packages large torrents) are written straight into their
+          // extracted layout while downloading, so no separate extraction pass is needed.
+          if (
+            ranged &&
+            /\.zip$/i.test(target) &&
+            Number(file.size) >= SEGMENT_MIN &&
+            !seen.has(unzipFolder.toLowerCase()) &&
+            ![...seen].some((key) => key.startsWith(unzipFolder.toLowerCase() + path.sep))
+          ) {
+            await fs.mkdir(path.dirname(target), { recursive: true });
+            await safePath(job.root, unzipFolder);
+            const journal = transferMetadataPath(target);
+            await safePath(path.dirname(target), journal);
+            const unzipped = await downloadStoredZip({
+              url: link,
+              folder: unzipFolder,
+              total: Number(file.size),
+              journal,
+              signal,
+              transport: this.fetch,
+              onProgress: report,
+              atomicJson,
+              retryAfter: recovery.retryAfter,
+              delay,
+            });
+            if (unzipped) {
+              Object.assign(entries.at(-1), { unzipped: true });
+              previous += Number(file.size || 0);
+              continue;
+            }
+            // Never mix a partial streamed layout with a normally extracted archive.
+            await fs.rm(unzipFolder, { recursive: true, force: true });
+            await fs.rm(journal, { force: true });
+          }
           await downloadFile(
             link,
             target,
             Number(file.size || 0),
             signal,
-            (received, _total, speed) => {
-              this.update(
-                job,
-                {
-                  received: previous + received,
-                  total,
-                  speed,
-                  progress: total
-                    ? Math.min(99, Math.floor(((previous + received) / total) * 100))
-                    : 0,
-                },
-                true,
-              ).catch(() => {});
-            },
+            report,
             api.downloadResponse ? api.downloadResponse.bind(api) : this.fetch,
             meter,
-            // MEGA streams are decrypted sequentially and cannot be split into ranges.
-            { segmented: !api.downloadResponse },
+            { segmented: ranged },
           );
           if (api.verifyFile) await api.verifyFile(target, file.id, signal);
           previous += Number(file.size || 0);
         }
-        job.recovery.files = entries.map(({ target, size, sha256, sha1, md5 }) => ({
+        job.recovery.files = entries.map(({ target, size, sha256, sha1, md5, unzipped }) => ({
           name: path.relative(raw, target),
+          ...(unzipped ? { unzipped: true } : {}),
           size,
           ...(sha256 ? { sha256 } : {}),
           ...(sha1 ? { sha1 } : {}),
@@ -1499,8 +1548,9 @@ class Downloads extends EventEmitter {
         throw error;
       };
       try {
+        // Streamed ZIP contents were CRC-verified entry by entry while downloading.
         verifiedArchives = await verifyDownloads(
-          entries,
+          entries.filter((entry) => !entry.unzipped),
           { signal, password: config.archivePassword || '' },
           (message) => this.update(job, { message }, true).catch(() => {}),
         );
@@ -1515,7 +1565,9 @@ class Downloads extends EventEmitter {
       });
       if (!present) {
         const existingPayload = await fs.stat(payload).catch(() => null);
-        if (existingPayload) await fs.rm(await safePath(job.root, payload), { recursive: true });
+        // A fully extracted payload is kept, so Retry only repeats the steps after extraction.
+        if (existingPayload && !(await extractionComplete(payload)))
+          await fs.rm(await safePath(job.root, payload), { recursive: true });
         for (let depth = 0; depth < 4; depth++)
           for (const name of [`unpack-${depth}`, `archive-layer-${depth}`])
             await fs.rm(await safePath(job.root, path.join(stage, name)), {
@@ -1550,7 +1602,7 @@ class Downloads extends EventEmitter {
         await safePath(job.root, destination);
         if (await fs.lstat(destination).catch(() => null))
           throw Error('The destination already exists. Existing files were preserved.');
-        await fs.rename(payload, destination);
+        await move(payload, destination);
         await this.checkpoint(job, 'committed');
         job.hasInstaller = Boolean(found.installer);
       }

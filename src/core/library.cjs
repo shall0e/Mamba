@@ -9,6 +9,29 @@ function within(root, candidate) {
     throw new Error('Path escapes the configured game folder.');
   return path.resolve(candidate);
 }
+const LOCKED = new Set(['EPERM', 'EACCES', 'EBUSY']);
+// Antivirus scanners and the search indexer briefly hold freshly extracted files open,
+// which makes Windows reject folder renames. Retry with backoff before giving up.
+async function move(from, to, attempts = process.platform === 'win32' ? 8 : 1) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fs.rename(from, to);
+    } catch (error) {
+      if (attempt >= attempts || !LOCKED.has(error.code)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(2000, 100 * 2 ** attempt)));
+    }
+  }
+}
+async function removeFolder(folder) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fs.rmdir(folder);
+    } catch (error) {
+      if (attempt >= 6 || !LOCKED.has(error.code)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 150 * attempt));
+    }
+  }
+}
 async function safePath(root, candidate) {
   const original = within(root, candidate);
   const relative = path.relative(path.resolve(root), original);
@@ -62,7 +85,8 @@ async function walk(root, depth = 6) {
 async function finishFlatten(root, transaction) {
   const holding = await safePath(root, within(root, transaction.holding));
   const nested = within(root, transaction.nested);
-  if (!path.basename(holding).startsWith('.mamba-wrapper-'))
+  const inPlace = transaction.inPlace === true && holding === nested;
+  if (!inPlace && !path.basename(holding).startsWith('.mamba-wrapper-'))
     throw Error('Invalid folder cleanup checkpoint.');
   const exists = await fs.lstat(holding).catch(() => null);
   if (exists) {
@@ -74,7 +98,7 @@ async function finishFlatten(root, transaction) {
       if (await fs.lstat(source).catch(() => null)) {
         if (await fs.lstat(destination).catch(() => null))
           throw Error('Folder cleanup found a collision. Existing files were preserved.');
-        await fs.rename(source, destination);
+        await move(source, destination);
       } else if (!(await fs.lstat(destination).catch(() => null)))
         throw Error('Folder cleanup requires review.');
     }
@@ -82,7 +106,7 @@ async function finishFlatten(root, transaction) {
       await fs.unlink(path.join(holding, 'ADD-GAME.cmd')).catch((error) => {
         if (error.code !== 'ENOENT') throw error;
       });
-    await fs.rmdir(holding);
+    await removeFolder(holding);
   } else if (!(await fs.lstat(nested).catch(() => null))) {
     // All moves may have completed before the journal was removed.
     for (const name of transaction.children)
@@ -151,32 +175,43 @@ async function flatten(root) {
       ),
     );
     if (collisions.length) break;
-    const holding = within(
+    let holding = within(
       root,
       path.join(root, '.mamba-wrapper-' + require('node:crypto').randomUUID()),
     );
-    await atomicJson(journal, {
-      nested,
-      holding,
-      children,
-      duplicateHelper: Boolean(duplicateHelper),
-    });
-    await fs.rename(nested, holding);
+    const checkpoint = { nested, holding, children, duplicateHelper: Boolean(duplicateHelper) };
+    await atomicJson(journal, checkpoint);
+    let inPlace = false;
+    try {
+      await move(nested, holding);
+    } catch (error) {
+      // Windows refuses to rename a folder while any file inside it is open. When no child
+      // shares the wrapper's own name, move the children out directly instead.
+      const own = folders[0].name.toLowerCase();
+      if (!LOCKED.has(error.code) || children.some((name) => name.toLowerCase() === own)) {
+        await fs.rm(journal, { force: true });
+        throw error;
+      }
+      holding = nested;
+      inPlace = true;
+      await atomicJson(journal, { ...checkpoint, holding, inPlace });
+    }
     const moved = [];
     try {
       for (const entry of children) {
-        await fs.rename(path.join(holding, entry), within(root, path.join(root, entry)));
+        await move(path.join(holding, entry), within(root, path.join(root, entry)));
         moved.push(entry);
       }
       if (duplicateHelper) await fs.unlink(path.join(holding, 'ADD-GAME.cmd'));
-      await fs.rmdir(holding);
+      await removeFolder(holding);
       await fs.rm(journal, { force: true });
       moves.push({ from: nested, to: root });
     } catch (error) {
-      if (duplicateHelper) await fs.writeFile(path.join(holding, 'ADD-GAME.cmd'), duplicateHelper);
+      if (duplicateHelper)
+        await fs.writeFile(path.join(holding, 'ADD-GAME.cmd'), duplicateHelper).catch(() => {});
       for (const entry of moved.reverse())
-        await fs.rename(path.join(root, entry), path.join(holding, entry));
-      await fs.rename(holding, nested);
+        await move(path.join(root, entry), path.join(holding, entry));
+      if (!inPlace) await move(holding, nested);
       await fs.rm(journal, { force: true });
       throw error;
     }
@@ -427,7 +462,8 @@ async function linkTree(from, to) {
   if (stat.isSymbolicLink()) throw Error('Symbolic links in game content are not supported.');
   if (!stat.isDirectory()) return linkFile(from, to);
   await fs.mkdir(to);
-  const entries = await fs.readdir(from);
+  // Download journals stay with the downloads; they are not game content.
+  const entries = (await fs.readdir(from)).filter((name) => !/^\.mamba-transfer$/i.test(name));
   // Bounded concurrency keeps large trees fast without exhausting file handles.
   for (let start = 0; start < entries.length; start += 32)
     await Promise.all(
@@ -446,12 +482,22 @@ async function copyArchiveSidecars(source, destination) {
     else if (!/\.(?:zip|7z|rar|r\d+|(?:7z|zip)\.\d+)$/i.test(entry.name)) await linkFile(from, to);
   }
 }
+// Written once the downloads are fully extracted into the payload, so a retry after a later
+// failure (for example a locked folder during cleanup) skips re-extracting everything.
+const EXTRACTED_MARKER = '.mamba-extracted';
+async function extractionComplete(payload) {
+  for (const name of [EXTRACTED_MARKER, '.mamba-flatten.json'])
+    if (await fs.lstat(path.join(payload, name)).catch(() => null)) return true;
+  return false;
+}
 async function unpack(downloads, payload, options, notify) {
+  const resumed = await extractionComplete(payload).catch(() => false);
   await fs.mkdir(payload, { recursive: true });
-  const files = await walk(downloads);
-  const initial = await detect(downloads);
+  const files = resumed ? [] : await walk(downloads);
+  const initial = resumed ? {} : await detect(downloads);
   const archives = initial.installer || initial.executable ? [] : archiveStarts(files);
-  if (!archives.length) {
+  if (resumed) notify('Finishing extracted files', null);
+  else if (!archives.length) {
     const names = (await fs.readdir(downloads)).filter((name) => !/^\.mamba-transfer$/i.test(name));
     let copied = 0;
     for (const name of names) {
@@ -469,7 +515,9 @@ async function unpack(downloads, payload, options, notify) {
       });
     }
   }
+  if (!resumed) await fs.writeFile(path.join(payload, EXTRACTED_MARKER), '');
   await flatten(payload);
+  await fs.rm(path.join(payload, EXTRACTED_MARKER), { force: true });
   for (let depth = 0; depth < 4; depth++) {
     const found = await detect(payload);
     if (found.executable || found.installer) break;
@@ -488,8 +536,8 @@ async function unpack(downloads, payload, options, notify) {
     // Keep sidecar content from the wrapper, without recursively extracting its archives again.
     await copyArchiveSidecars(payload, nested);
     const old = path.join(path.dirname(payload), `archive-layer-${depth}`);
-    await fs.rename(payload, old);
-    await fs.rename(nested, payload);
+    await move(payload, old);
+    await move(nested, payload);
     await flatten(payload);
   }
   return detect(payload);
@@ -671,6 +719,8 @@ class Library {
 }
 module.exports = {
   Library,
+  move,
+  extractionComplete,
   within,
   safePath,
   safeName,

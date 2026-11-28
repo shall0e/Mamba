@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.6.4
+
+- Stored ZIPs from TorBox (how it packages large torrents) are written straight into the game folder while downloading, with every file CRC-checked, so there is no separate extraction pass.
+- Fixed installs failing with EPERM when Windows briefly locks freshly extracted files: folder renames are retried, and locked wrapper folders are emptied in place.
+- Retry reuses a finished extraction instead of extracting the archive again.
+- Download tracking files are no longer copied into installed game folders.
+
 ## 1.6.3
 
 - Automatic downloads prefer portable releases that run without setup, and rank installer-based repacks lower.
