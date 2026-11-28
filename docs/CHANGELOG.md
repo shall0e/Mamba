@@ -1,7 +1,14 @@
 # Changelog
 
-## Unreleased
+## 1.6.3
 
+- Automatic downloads prefer portable releases that run without setup, and rank installer-based repacks lower.
+- TorBox is always used when it can serve a release; Real-Debrid and direct hosts are used only as a last resort.
+- Automatic downloads speed-test up to three equivalent mirrors (cached TorBox or direct) and keep the fastest. Temporary TorBox test transfers are removed; existing transfers are never touched.
+- Large files download over 8 parallel connections with resumable segments, falling back to a single connection when a host does not support it.
+- Extraction no longer decompresses archives twice: corruption is detected during extraction and still triggers the one-time redownload. 7-Zip runs multithreaded.
+- Releases that are not archived are hard-linked into place instead of copied.
+- Simplified the search header, redesigned the game details page and kept the screenshot carousel frame fixed.
 - Search result cards: removed trademark symbols and the repeated release year from titles, unified the year, size and service text, and kept the action button visible and aligned at the bottom of every card.
 - Fixed settings controls that should stay disabled being re-enabled whenever settings finished saving.
 - Game details show Steam screenshots and trailers in a carousel with a thumbnail strip, arrow-key navigation and a full-size screenshot viewer (previous/next, Esc or click outside to close).
